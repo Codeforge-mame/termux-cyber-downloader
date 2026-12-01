@@ -466,10 +466,11 @@ document_manage_matches() {
     printf ' %s) %s\n    Storage: %s\n    Path: %s\n' "$idx" "${src##*/}" "$(document_storage_label_for_path "$src")" "$src"
   done
   printf '\n'
-  local can_convert=0 can_clean=0 can_verify=0
+  local can_convert=0 can_clean=0 can_verify=0 can_compress=0
   for src in "${selected[@]}"; do
     if document_file_is_convertible "$src"; then can_convert=1; fi
     if document_file_metadata_supported "$src"; then can_clean=1; can_verify=1; fi
+    if document_is_video_file "$src"; then can_compress=1; fi
   done
   local operation_choices="1 2 3 0"
   printf '%s\n' " 1) Copy" " 2) Move" " 3) Delete"
@@ -488,6 +489,10 @@ document_manage_matches() {
   if (( can_verify )); then
     printf '%s\n' " 7) Check metadata (verify privacy-sensitive fields)"
     operation_choices="$operation_choices 7"
+  fi
+  if (( can_compress )); then
+    printf '%s\n' " 8) Compress selected video(s)"
+    operation_choices="$operation_choices 8"
   fi
   printf '%s\n' " 0) Cancel"
   ask_choice "Choose operation: " action "$operation_choices" || return 1
@@ -521,6 +526,15 @@ document_manage_matches() {
         fi
       done
       printf '\nMetadata cleaning summary: %s created, %s skipped/failed.\n' "$clean_count" "$clean_failed"
+      ;;
+    8)
+      for src in "${selected[@]}"; do
+        if document_is_video_file "$src"; then
+          document_compress_video "$src" || warn "Compression failed: ${src##*/}"
+        else
+          warn "Skipped non-video: ${src##*/}"
+        fi
+      done
       ;;
     7)
       local verify_clean=0 verify_remaining=0 verify_failed=0 verify_rc

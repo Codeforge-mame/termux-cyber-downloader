@@ -1,37 +1,150 @@
 #!/data/data/com.termux/files/usr/bin/bash
 
 document_is_video_file() {
-  local ext="${1##*.}"; ext="${ext,,}"
-  case "$ext" in mp4|mkv|mov|avi|webm|m4v|3gp|mpeg|mpg) return 0 ;; *) return 1 ;; esac
+  local ext="${1##*.}"
+  ext="${ext,,}"
+  case "$ext" in
+    mp4|mkv|mov|avi|webm|m4v|3gp|mpeg|mpg) return 0 ;;
+    *) return 1 ;;
+  esac
 }
+
 document_compress_video() {
-  local src="$1" choice crf scale preset outdir name stem output suffix rc bytes_src bytes_out savings
+  local src="$1" choice crf scale preset outdir name stem output suffix rc
+  local duration progress_file log_file pid elapsed current percent remaining
+  local speed bar_width filled empty time_str eta_str bytes_src bytes_out savings
+  local speed_num
+
   [[ -f "$src" && -r "$src" ]] || { err "Video unavailable."; return 1; }
   command -v ffmpeg >/dev/null 2>&1 || { err "Install FFmpeg: pkg install ffmpeg"; return 1; }
+  command -v ffprobe >/dev/null 2>&1 || { err "FFprobe unavailable."; return 1; }
+
   banner "VIDEO COMPRESSION"
   printf 'File: %s\nSize: %s\n\n' "$src" "$(document_file_size "$src")"
-  printf '%s\n' " 1) Light (original resolution)" " 2) Balanced (720p maximum)" " 3) Small (480p maximum)" " 4) Custom" " 0) Cancel"
+
+  printf '%s\n' \
+    " 1) Light (original resolution)" \
+    " 2) Balanced (720p maximum)" \
+    " 3) Small (480p maximum)" \
+    " 4) Custom" \
+    " 0) Cancel"
+
   ask_choice "Preset: " choice "1 2 3 4 0" || return 1
+
   case "$choice" in
     0) return 0 ;;
     1) preset=light; crf=27; scale="" ;;
     2) preset=balanced; crf=28; scale="scale='min(1280,iw)':-2" ;;
     3) preset=small; crf=30; scale="scale='min(854,iw)':-2" ;;
-    4) ask_choice "Resolution: 1) Original 2) 720p max 3) 480p max: " choice "1 2 3" || return 1
-       case "$choice" in 1) scale="" ;; 2) scale="scale='min(1280,iw)':-2" ;; 3) scale="scale='min(854,iw)':-2" ;; esac
+    4)
+       ask_choice "Resolution: 1) Original 2) 720p max 3) 480p max: " choice "1 2 3" || return 1
+       case "$choice" in
+         1) scale="" ;;
+         2) scale="scale='min(1280,iw)':-2" ;;
+         3) scale="scale='min(854,iw)':-2" ;;
+       esac
        ask_pattern "CRF 18-35 (higher = smaller, lower quality): " crf '^(1[89]|2[0-9]|3[0-5])$' "CRF must be 18-35." || return 1
-       preset=custom ;;
+       preset=custom
+       ;;
+    *) return 1 ;;
   esac
-  outdir="$DOC_DIR/CompressedVideos"; mkdir -p "$outdir" || { err "Cannot create output directory."; return 1; }
-  name="${src##*/}"; stem="${name%.*}"; output="$outdir/${stem}_${preset}.mp4"; suffix=1
-  while [[ -e "$output" ]]; do output="$outdir/${stem}_${preset}_$suffix.mp4"; ((suffix+=1)); done
-  info "Compressing with FFmpeg. Phone may heat up during processing."
-  if [[ -n "$scale" ]]; then ffmpeg -hide_banner -loglevel error -i "$src" -vf "$scale" -c:v libx264 -preset medium -crf "$crf" -c:a aac -b:a 128k -movflags +faststart "$output"; else ffmpeg -hide_banner -loglevel error -i "$src" -c:v libx264 -preset medium -crf "$crf" -c:a aac -b:a 128k -movflags +faststart "$output"; fi
-  rc=$?
-  if (( rc == 0 )) && [[ -s "$output" ]]; then
-    bytes_src=$(stat -c '%s' "$src" 2>/dev/null); bytes_out=$(stat -c '%s' "$output" 2>/dev/null)
-    if [[ "$bytes_src" =~ ^[0-9]+$ && "$bytes_out" =~ ^[0-9]+$ ]] && (( bytes_src > 0 )); then savings=$((100*(bytes_src-bytes_out)/bytes_src)); printf '\nOriginal: %s\nOutput: %s\n' "$(document_file_size "$src")" "$(document_file_size "$output")"; (( savings > 0 )) && ok "About $savings% smaller." || warn "Size did not decrease."; fi
-    ok "Saved: $output"; info "Original remains untouched."; command -v termux-media-scan >/dev/null 2>&1 && termux-media-scan "$output" >/dev/null 2>&1 || true; return 0
+
+  outdir="$DOC_DIR/CompressedVideos"
+  mkdir -p "$outdir" || { err "Cannot create output directory."; return 1; }
+
+  name="${src##*/}"
+  stem="${name%.*}"
+  output="$outdir/${stem}_${preset}.mp4"
+  suffix=1
+
+  while [[ -e "$output" ]]; do
+    output="$outdir/${stem}_${preset}_$suffix.mp4"
+    ((suffix+=1))
+  done
+
+  duration="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$src" 2>/dev/null)"
+  if [[ ! "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk "BEGIN { exit !($duration > 0) }"; then
+    err "Could not determine video duration."
+    return 1
   fi
-  rm -f "$output"; err "Compression failed. Original unchanged."; return 1
+
+  progress_file="$(mktemp)"
+  log_file="$(mktemp)"
+  bar_width=20
+
+  info "Encoding with fast software encoder..."
+
+  if [[ -n "$scale" ]]; then
+    ffmpeg -y -hide_banner -loglevel error -nostats \
+      -i "$src" -vf "$scale" \
+      -c:v libx264 -preset ultrafast -crf "$crf" \
+      -c:a aac -b:a 96k -movflags +faststart \
+      -progress "$progress_file" "$output" > /dev/null 2>"$log_file" &
+  else
+    ffmpeg -y -hide_banner -loglevel error -nostats \
+      -i "$src" \
+      -c:v libx264 -preset ultrafast -crf "$crf" \
+      -c:a aac -b:a 96k -movflags +faststart \
+      -progress "$progress_file" "$output" > /dev/null 2>"$log_file" &
+  fi
+
+  pid=$!
+  SECONDS=0
+
+  while kill -0 "$pid" 2>/dev/null; do
+    current="$(awk -F= '$1=="out_time_us" {v=$2} END {print v+0}' "$progress_file" 2>/dev/null)"
+    speed="$(awk -F= '$1=="speed" {v=$2} END {print v}' "$progress_file" 2>/dev/null)"
+    elapsed=$SECONDS
+
+    percent="$(awk -v c="$current" -v d="$duration" 'BEGIN {p=(c/1000000)/d*100; if(p>100)p=100; if(p<0)p=0; printf "%d",p}')"
+    speed_num="${speed%x}"
+
+    remaining="$(awk -v c="$current" -v d="$duration" -v s="$speed_num" -v e="$elapsed" 'BEGIN {t=c/1000000; if(s+0>0 && t<d) printf "%d",(d-t)/(s+0); else if(t>0 && t<d) printf "%d",e*(d-t)/t; else print 0}')"
+
+    filled=$((percent * bar_width / 100))
+    empty=$((bar_width - filled))
+
+    printf -v time_str '%02d:%02d' $((elapsed/60)) $((elapsed%60))
+    printf -v eta_str '%02d:%02d' $((remaining/60)) $((remaining%60))
+
+    printf '\r\033[K['
+    printf '%*s' "$filled" '' | tr ' ' '#'
+    printf '%*s' "$empty" '' | tr ' ' '-'
+    printf '] %3s%% | %s | Elapsed: %s | ETA: %s' \
+      "$percent" "${speed:-0x}" "$time_str" "$eta_str"
+
+    sleep 1
+  done
+
+  wait "$pid"
+  rc=$?
+
+  elapsed=$SECONDS
+  printf '\r\033[K['
+  printf '%*s' "$bar_width" '' | tr ' ' '#'
+  printf '] 100%% | Elapsed: %02d:%02d\n' $((elapsed/60)) $((elapsed%60))
+
+  if (( rc == 0 )) && [[ -s "$output" ]]; then
+    bytes_src=$(stat -c '%s' "$src" 2>/dev/null)
+    bytes_out=$(stat -c '%s' "$output" 2>/dev/null)
+
+    if [[ "$bytes_src" =~ ^[0-9]+$ && "$bytes_out" =~ ^[0-9]+$ ]] && (( bytes_src > 0 )); then
+      savings=$((100*(bytes_src-bytes_out)/bytes_src))
+      printf '\nOriginal: %s\nOutput: %s\n' "$(document_file_size "$src")" "$(document_file_size "$output")"
+      (( savings > 0 )) && ok "About $savings% smaller." || warn "Size did not decrease."
+    fi
+
+    ok "Saved: $output"
+    info "Original remains untouched."
+
+    command -v termux-media-scan >/dev/null 2>&1 && termux-media-scan "$output" >/dev/null 2>&1 || true
+    rm -f "$progress_file" "$log_file"
+    return 0
+  fi
+
+  printf '\n'
+  cat "$log_file"
+  rm -f "$progress_file" "$log_file" "$output"
+  err "Compression failed. Original unchanged."
+  return 1
 }
