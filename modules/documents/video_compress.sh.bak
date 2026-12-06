@@ -12,11 +12,12 @@ document_is_video_file() {
 document_compress_video() {
   local src="$1" choice crf scale preset outdir name stem output suffix rc
   local duration progress_file log_file pid elapsed current percent remaining
-  local bar_width filled empty time_str eta_str bytes_src bytes_out savings
+  local speed bar_width filled empty time_str eta_str bytes_src bytes_out savings
+  local speed_num
 
   [[ -f "$src" && -r "$src" ]] || { err "Video unavailable."; return 1; }
   command -v ffmpeg >/dev/null 2>&1 || { err "Install FFmpeg: pkg install ffmpeg"; return 1; }
-  command -v ffprobe >/dev/null 2>&1 || { err "FFprobe unavailable. Install FFmpeg."; return 1; }
+  command -v ffprobe >/dev/null 2>&1 || { err "FFprobe unavailable."; return 1; }
 
   banner "VIDEO COMPRESSION"
   printf 'File: %s\nSize: %s\n\n' "$src" "$(document_file_size "$src")"
@@ -62,44 +63,43 @@ document_compress_video() {
   done
 
   duration="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$src" 2>/dev/null)"
-  if [[ ! "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]] || awk "BEGIN { exit !($duration > 0) }"; then
-    :
-  else
+  if [[ ! "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk "BEGIN { exit !($duration > 0) }"; then
     err "Could not determine video duration."
     return 1
   fi
 
   progress_file="$(mktemp)"
   log_file="$(mktemp)"
-  bar_width=30
+  bar_width=20
 
-  info "Preparing compression..."
+  info "Encoding with fast software encoder..."
 
   if [[ -n "$scale" ]]; then
     ffmpeg -y -hide_banner -loglevel error -nostats \
       -i "$src" -vf "$scale" \
-      -c:v libx264 -preset medium -crf "$crf" \
-      -c:a aac -b:a 128k -movflags +faststart \
+      -c:v libx264 -preset ultrafast -crf "$crf" \
+      -c:a aac -b:a 96k -movflags +faststart \
       -progress "$progress_file" "$output" > /dev/null 2>"$log_file" &
   else
     ffmpeg -y -hide_banner -loglevel error -nostats \
       -i "$src" \
-      -c:v libx264 -preset medium -crf "$crf" \
-      -c:a aac -b:a 128k -movflags +faststart \
+      -c:v libx264 -preset ultrafast -crf "$crf" \
+      -c:a aac -b:a 96k -movflags +faststart \
       -progress "$progress_file" "$output" > /dev/null 2>"$log_file" &
   fi
 
   pid=$!
   SECONDS=0
 
-  printf '\n'
-
   while kill -0 "$pid" 2>/dev/null; do
     current="$(awk -F= '$1=="out_time_us" {v=$2} END {print v+0}' "$progress_file" 2>/dev/null)"
+    speed="$(awk -F= '$1=="speed" {v=$2} END {print v}' "$progress_file" 2>/dev/null)"
     elapsed=$SECONDS
 
     percent="$(awk -v c="$current" -v d="$duration" 'BEGIN {p=(c/1000000)/d*100; if(p>100)p=100; if(p<0)p=0; printf "%d",p}')"
-    remaining="$(awk -v c="$current" -v d="$duration" -v e="$elapsed" 'BEGIN {t=c/1000000; if(t>0 && t<d) printf "%d",e*(d-t)/t; else print 0}')"
+    speed_num="${speed%x}"
+
+    remaining="$(awk -v c="$current" -v d="$duration" -v s="$speed_num" -v e="$elapsed" 'BEGIN {t=c/1000000; if(s+0>0 && t<d) printf "%d",(d-t)/(s+0); else if(t>0 && t<d) printf "%d",e*(d-t)/t; else print 0}')"
 
     filled=$((percent * bar_width / 100))
     empty=$((bar_width - filled))
@@ -107,10 +107,11 @@ document_compress_video() {
     printf -v time_str '%02d:%02d' $((elapsed/60)) $((elapsed%60))
     printf -v eta_str '%02d:%02d' $((remaining/60)) $((remaining%60))
 
-    printf '\r  ['
-    printf '%*s' "$filled" ''
-    printf '%*s' "$empty" ''
-    printf '] %3s%% | Elapsed: %s | ETA: %s' "$percent" "$time_str" "$eta_str"
+    printf '\r\033[K['
+    printf '%*s' "$filled" '' | tr ' ' '#'
+    printf '%*s' "$empty" '' | tr ' ' '-'
+    printf '] %3s%% | %s | Elapsed: %s | ETA: %s' \
+      "$percent" "${speed:-0x}" "$time_str" "$eta_str"
 
     sleep 1
   done
@@ -118,18 +119,10 @@ document_compress_video() {
   wait "$pid"
   rc=$?
 
-  current="$(awk -F= '$1=="out_time_us" {v=$2} END {print v+0}' "$progress_file" 2>/dev/null)"
   elapsed=$SECONDS
-  percent=100
-
-  filled=$bar_width
-  empty=0
-  printf '\r  ['
-  printf '%*s' "$filled" ''
-  printf '%*s' "$empty" ''
-  printf '] 100%% | Elapsed: %02d:%02d | Complete\n' $((elapsed/60)) $((elapsed%60))
-
-  rm -f "$progress_file"
+  printf '\r\033[K['
+  printf '%*s' "$bar_width" '' | tr ' ' '#'
+  printf '] 100%% | Elapsed: %02d:%02d\n' $((elapsed/60)) $((elapsed%60))
 
   if (( rc == 0 )) && [[ -s "$output" ]]; then
     bytes_src=$(stat -c '%s' "$src" 2>/dev/null)
@@ -145,13 +138,13 @@ document_compress_video() {
     info "Original remains untouched."
 
     command -v termux-media-scan >/dev/null 2>&1 && termux-media-scan "$output" >/dev/null 2>&1 || true
-    rm -f "$log_file"
+    rm -f "$progress_file" "$log_file"
     return 0
   fi
 
   printf '\n'
   cat "$log_file"
-  rm -f "$log_file" "$output"
+  rm -f "$progress_file" "$log_file" "$output"
   err "Compression failed. Original unchanged."
   return 1
 }

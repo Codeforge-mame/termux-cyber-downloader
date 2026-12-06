@@ -125,19 +125,68 @@ document_compress_video() {
   printf '] 100%% | Elapsed: %02d:%02d\n' $((elapsed/60)) $((elapsed%60))
 
   if (( rc == 0 )) && [[ -s "$output" ]]; then
+    # Verify that the compressed output contains a readable video stream.
+    local output_video output_duration
+    output_video="$(ffprobe -v error -select_streams v:0 \
+      -show_entries stream=codec_type -of csv=p=0 "$output" 2>/dev/null)"
+    output_duration="$(ffprobe -v error -show_entries format=duration \
+      -of default=noprint_wrappers=1:nokey=1 "$output" 2>/dev/null)"
+
+    if [[ "$output_video" != "video" ]] ||
+       [[ ! "$output_duration" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+       ! awk "BEGIN { exit !($output_duration > 0) }"; then
+      rm -f "$progress_file" "$log_file" "$output"
+      err "Output verification failed. Original preserved."
+      return 1
+    fi
+
     bytes_src=$(stat -c '%s' "$src" 2>/dev/null)
     bytes_out=$(stat -c '%s' "$output" 2>/dev/null)
 
-    if [[ "$bytes_src" =~ ^[0-9]+$ && "$bytes_out" =~ ^[0-9]+$ ]] && (( bytes_src > 0 )); then
+    printf '\nOriginal: %s\nCompressed: %s\n' \
+      "$(document_file_size "$src")" "$(document_file_size "$output")"
+
+    if [[ "$bytes_src" =~ ^[0-9]+$ && "$bytes_out" =~ ^[0-9]+$ ]] &&
+       (( bytes_src > 0 )); then
       savings=$((100*(bytes_src-bytes_out)/bytes_src))
-      printf '\nOriginal: %s\nOutput: %s\n' "$(document_file_size "$src")" "$(document_file_size "$output")"
-      (( savings > 0 )) && ok "About $savings% smaller." || warn "Size did not decrease."
+
+      if (( savings > 0 )); then
+        ok "About $savings% smaller."
+      else
+        warn "Compressed file is not smaller than the original."
+      fi
     fi
 
-    ok "Saved: $output"
-    info "Original remains untouched."
+    ok "Compression successful and output verified."
+    info "Saved: $output"
 
-    command -v termux-media-scan >/dev/null 2>&1 && termux-media-scan "$output" >/dev/null 2>&1 || true
+    command -v termux-media-scan >/dev/null 2>&1 &&
+      termux-media-scan "$output" >/dev/null 2>&1 || true
+
+    printf '\n'
+    info "What would you like to do with the original?"
+    printf '  1) Delete original (free %s)\n' "$(document_file_size "$src")"
+    printf '  2) Keep original\n'
+
+    choice=2
+    if ! ask_choice "Choose [1-2]: " choice "1 2"; then
+      choice=2
+    fi
+
+    if [[ "$choice" == "1" ]]; then
+      if [[ -f "$src" && "$src" != "$output" ]]; then
+        if rm -- "$src"; then
+          ok "Original deleted. Storage space reclaimed."
+        else
+          warn "Could not delete original. It has been kept."
+        fi
+      else
+        warn "Original file is unavailable or unsafe to delete."
+      fi
+    else
+      info "Original kept."
+    fi
+
     rm -f "$progress_file" "$log_file"
     return 0
   fi
